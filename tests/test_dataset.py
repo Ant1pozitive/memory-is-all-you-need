@@ -1,11 +1,16 @@
-import pytest
+import copy
+from config import cfg as global_cfg
 from data.copy_dataset import CopyDataset
 
-@pytest.fixture
-def ds():
-    return CopyDataset(vocab_size=10, seq_len=3, delay_len=2)
 
-def test_getitem(ds):
-    inp, tgt = next(iter(ds))
-    assert len(inp) == 3 + 2 + 1 + 3
-    assert (tgt[-3:] == inp[:3]).all()
+def test_copy_dataset_shapes_and_targets():
+    c = copy.deepcopy(global_cfg)
+    c.model.vocab_size = 10
+    c.task.seq_len = 3
+    c.task.delay_len = 2
+    ds = CopyDataset(c, split="val")
+    inputs, targets = ds[0]
+    assert len(inputs) == 3 + 2 + 1 + 3
+    assert len(targets) == len(inputs)
+    assert (targets[-3:] == inputs[:3]).all()
+    assert (targets[:-3] == -100).all()

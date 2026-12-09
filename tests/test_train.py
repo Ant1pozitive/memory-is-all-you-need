@@ -1,26 +1,43 @@
-import pytest
+import copy
 import torch
-from model.memnet import MemNet
-from config import cfg
-from train import train_epoch, evaluate
 from torch.utils.data import DataLoader
+
+from config import cfg as global_cfg
+from model.memnet import MemNet
 from data.copy_dataset import CopyDataset
 
-@pytest.fixture
-def model():
-    cfg.train.batch_size = 2
-    cfg.train.epochs = 1
-    cfg.task.seq_len = 2
-    cfg.task.delay_len = 2
-    return MemNet(cfg).to('cpu')
 
-def test_train_eval(model):
-    ds = CopyDataset(cfg.model.vocab_size, cfg.task.seq_len, cfg.task.delay_len)
-    loader = DataLoader(ds, batch_size=cfg.train.batch_size)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
-    scaler = torch.cuda.amp.GradScaler(enabled=False)
-    tr_loss = train_epoch(model, loader, opt, scaler, 'cpu', cfg, 1)
-    assert tr_loss > 0
-    val_loss, acc, pos_acc = evaluate(model, loader, 'cpu', cfg)
-    assert val_loss > 0
-    assert len(pos_acc) == cfg.task.seq_len
+def test_memnet_forward_and_backward_smoke():
+    c = copy.deepcopy(global_cfg)
+    c.device = "cpu"
+    c.train.use_compile = False
+    c.train.mixed_precision = False
+    c.model.vocab_size = 12
+    c.model.embed_dim = 32
+    c.model.hidden_dim = 64
+    c.model.num_layers = 1
+    c.model.num_heads_attn = 4
+    c.model.max_seq_len = 32
+    c.memory.dim = 16
+    c.memory.heads = 2
+    c.memory.topk = 2
+    c.memory.stm_slots = 8
+    c.memory.ltm_slots = 12
+    c.memory.bottleneck_dim = 8
+    c.memory.n_synthesis_layers = 1
+    c.memory.synthesis_heads = 4
+    c.memory.synthesis_interval = 2
+    c.task.seq_len = 3
+    c.task.delay_len = 2
+    model = MemNet(c)
+    x = torch.randint(0, c.model.vocab_size, (2, 7))
+    result = model(x, return_attn=True)
+    logits, recon, (r_stm, r_ltm), w, (a_stm, a_ltm) = result
+    assert logits.shape == (2, 7, c.model.vocab_size)
+    assert recon.shape[:2] == (2, 7)
+    assert r_stm.shape[-1] == c.memory.stm_slots
+    assert r_ltm.shape[-1] == c.memory.ltm_slots
+    assert w.shape[-1] == c.memory.stm_slots
+    loss = logits.square().mean() + recon.square().mean()
+    loss.backward()
+    assert any(p.grad is not None for p in model.parameters())

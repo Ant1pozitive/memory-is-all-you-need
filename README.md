@@ -190,3 +190,16 @@ Expect:
 This project is licensed under the MIT License.
 
 *Authored by Ant1pozitive*
+
+
+## Research patch and validation
+
+See [`RESEARCH_NOTES.md`](RESEARCH_NOTES.md) for the exact changes, research hypotheses, related-work caveats, and a proposed ablation plan.
+
+Run the test suite:
+
+```bash
+PYTHONPATH=. python -m pytest -q
+```
+
+The tests cover memory reset/read/write, deterministic meta retrieval, decay-gate initialization, memory synthesis, and a full model forward/backward smoke test. Passing these tests validates software behavior, not benchmark superiority.

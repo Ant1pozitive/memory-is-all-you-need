@@ -66,10 +66,10 @@ class MemNet(nn.Module):
             # 1. READ with Uncertainty
             beta_r = F.softplus(self.controller.beta_read).clamp(1, 20)
             read_stm, r_w_stm, conf_stm = self.memory.read(
-                stm_mem, self.memory.stm_adjacency, read_key, beta_r
+                stm_mem, self.memory.stm_adjacency, read_key, beta_r, self.memory.stm_age
             )
             read_ltm, r_w_ltm, conf_ltm = self.memory.read(
-                ltm_mem, self.memory.ltm_adjacency, read_key, beta_r
+                ltm_mem, self.memory.ltm_adjacency, read_key, beta_r, self.memory.ltm_age
             )
 
             # Uncertainty-aware fusion
