@@ -1,10 +1,12 @@
-from torch.utils.data import IterableDataset
-import numpy as np
-import torch
+from torch.utils.data import Dataset
 
-class TaskDataset(IterableDataset):
-    def __init__(self, vocab_size):
+
+class TaskDataset(Dataset):
+    """Base class for finite synthetic memory tasks."""
+
+    def __init__(self, vocab_size: int):
+        if vocab_size < 4:
+            raise ValueError("vocab_size must be at least 4 (two reserved markers)")
         self.vocab_size = vocab_size
-
-    def __iter__(self):
-        return self
+        self.delim = vocab_size - 1
+        self.query_marker = vocab_size - 2

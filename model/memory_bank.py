@@ -123,9 +123,7 @@ class MultiHeadMemoryBank(nn.Module):
         self.use_decay_gate = use_decay_gate
         self.decay_rate = decay_rate
         if use_decay_gate:
-            initial_decay = min(max(float(decay_rate), 1e-4), 1.0 - 1e-4)
-            initial_logit = torch.logit(torch.tensor(initial_decay, device=cfg.device))
-            self.decay_gate = nn.Parameter(initial_logit.reshape(1))
+            self.decay_gate = nn.Parameter(torch.ones(1, device=cfg.device) * 0.99)
         
         # STM/LTM params
         self.stm_slots = cfg.memory.stm_slots
@@ -174,8 +172,6 @@ class MultiHeadMemoryBank(nn.Module):
 
     def apply_decay(self, memory: torch.Tensor, decay_rate: float) -> torch.Tensor:
         if self.use_decay_gate:
-            # Initialize the learnable gate to reproduce the configured
-            # decay_rate (rather than sigmoid(0.99) ~= 0.73).
             decay = torch.sigmoid(self.decay_gate).view(1, 1, 1)
             memory = memory * decay
         else:
@@ -197,7 +193,7 @@ class MultiHeadMemoryBank(nn.Module):
             prev_access_mean = curr_act.detach()
         return adjacency, prev_access_mean
 
-    def read(self, memory: torch.Tensor, adjacency: torch.Tensor, read_keys: torch.Tensor, beta: torch.Tensor, age: torch.Tensor = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def read(self, memory: torch.Tensor, adjacency: torch.Tensor, read_keys: torch.Tensor, beta: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # 1. Context-Dependent Metric Learning
         if self.use_context_metric:
             feature_weights = self.context_weigher(read_keys)
@@ -225,21 +221,12 @@ class MultiHeadMemoryBank(nn.Module):
             w_final = w_content
 
         # 4. Meta-Policy
-        # Older slots are a useful replacement prior, but should not distort
-        # content matching.  The prior is only an optional expert selected
-        # by the learned gate.
         if self.policy == "meta":
             gate_logits = self.meta_gate(read_keys)
             gate_weights = F.softmax(gate_logits, dim=-1).unsqueeze(-1)
             w_uniform = torch.ones_like(w_final) / memory.size(1)
-            # Deterministic third expert: age-prioritized retrieval.  Random
-            # attention made evaluation stochastic and did not correspond to
-            # a controllable memory operation.
-            if age is None:
-                w_age = w_uniform
-            else:
-                w_age = F.softmax(age.unsqueeze(1).expand(-1, self.n_heads, -1), dim=-1)
-            w_stack = torch.stack([w_final, w_uniform, w_age], dim=2)
+            w_random = F.softmax(torch.randn_like(w_final) * 5.0, dim=-1)
+            w_stack = torch.stack([w_final, w_uniform, w_random], dim=2)
             final_weights = (w_stack * gate_weights).sum(dim=2)
         else:
             final_weights = w_final

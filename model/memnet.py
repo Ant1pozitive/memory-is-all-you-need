@@ -1,134 +1,193 @@
+"""MOSAIC-MemNet: Transformer controller with self-verifying associative memory."""
+
+from __future__ import annotations
+
+from typing import Optional
+
 import torch
 from torch import nn
 import torch.nn.functional as F
-from .memory_bank import MultiHeadMemoryBank
+
+from .associative_memory import MOSAICMemory, MOSAICState
 from .controller import TransformerController
 
+
 class MemNet(nn.Module):
-    def __init__(self, cfg):
+    """Memory-augmented sequence model.
+
+    Memory is local to a sequence by default. Pass ``memory_state`` returned by a
+    previous call to continue a stream across chunks. Set ``detach()`` on that
+    state between chunks for truncated backpropagation through time.
+
+    Return contract remains ``(logits, reconstruction, auxiliary)``. When
+    ``return_attn=True``, auxiliary is a dict of retrieval/write diagnostics.
+    When ``return_state=True``, a fourth return item contains the updated state.
+    """
+
+    def __init__(self, cfg) -> None:
         super().__init__()
         self.cfg = cfg
-
-        self.memory = MultiHeadMemoryBank(
-            num_slots=cfg.memory.slots,
-            slot_dim=cfg.memory.dim,
-            n_heads=cfg.memory.heads,
-            topk=cfg.memory.topk,
-            policy=cfg.memory.policy,
-            use_decay_gate=cfg.memory.use_decay_gate,
-            decay_rate=cfg.memory.decay_rate,
-            bottleneck_dim=cfg.memory.bottleneck_dim,
-            n_synthesis_layers=cfg.memory.n_synthesis_layers,
-            synthesis_heads=cfg.memory.synthesis_heads,
-            use_hebbian_graph=cfg.memory.use_hebbian_graph,
-            hebbian_lr=cfg.memory.hebbian_lr,
-            hebbian_decay=cfg.memory.hebbian_decay,
-            graph_influence=cfg.memory.graph_influence,
-            cfg=cfg 
-        )
-
+        self.memory = MOSAICMemory(cfg)
         self.controller = TransformerController(
-            cfg.model.vocab_size, cfg.model.embed_dim, cfg.model.hidden_dim,
-            cfg.memory.dim, cfg.memory.heads, cfg.model.num_layers,
-            cfg.model.num_heads_attn, cfg.model.max_seq_len
+            vocab_size=cfg.model.vocab_size,
+            embed_dim=cfg.model.embed_dim,
+            hidden_dim=cfg.model.hidden_dim,
+            mem_dim=cfg.memory.dim,
+            n_heads=cfg.memory.heads,
+            num_layers=cfg.model.num_layers,
+            num_heads_attn=cfg.model.num_heads_attn,
+            max_seq_len=cfg.model.max_seq_len,
         )
-
         self.hallucination_head = nn.Linear(cfg.memory.dim, cfg.model.embed_dim)
 
-        # torch.compile compatibility
-        if cfg.train.use_compile and torch.__version__ >= "2.0":
-            self = torch.compile(self, mode="reduce-overhead")
+    def forward(
+        self,
+        input_seq: torch.Tensor,
+        return_attn: bool = False,
+        memory_state: Optional[MOSAICState] = None,
+        write_mask: Optional[torch.Tensor] = None,
+        write_key_mask: Optional[torch.Tensor] = None,
+        return_state: bool = False,
+    ):
+        if input_seq.ndim != 2:
+            raise ValueError("input_seq must have shape [batch, sequence]")
+        batch_size, sequence_length = input_seq.shape
+        if sequence_length == 0:
+            raise ValueError("input_seq must contain at least one token")
 
-    def forward(self, input_seq: torch.Tensor, return_attn: bool = False):
-        B, T = input_seq.shape
-        device = input_seq.device
+        if memory_state is None:
+            memory_state = self.memory.initial_state(
+                batch_size=batch_size,
+                device=input_seq.device,
+                dtype=self.controller.embed.weight.dtype,
+            )
+        elif memory_state.last_read.shape[0] != batch_size:
+            raise ValueError("memory_state batch size does not match input_seq")
 
-        stm_mem, ltm_mem = self.memory.reset_memory(B, device)
-        read_vec = torch.zeros(B, self.cfg.memory.dim, device=device)
+        if write_mask is None:
+            write_mask = torch.ones(
+                batch_size, sequence_length, device=input_seq.device, dtype=torch.bool
+            )
+        else:
+            if write_mask.shape != input_seq.shape:
+                raise ValueError("write_mask must have the same [B,T] shape as input_seq")
+            write_mask = write_mask.to(device=input_seq.device, dtype=torch.bool)
 
-        logits_list = []
-        recon_list = []
-        
-        # Collect for train.py losses
-        read_w_stm_list = []
-        read_w_ltm_list = []
-        write_w_list = []
-        adj_stm_list = []
-        adj_ltm_list = []
+        if write_key_mask is None:
+            write_key_mask = torch.zeros(
+                batch_size, sequence_length, device=input_seq.device, dtype=torch.bool
+            )
+        else:
+            if write_key_mask.shape != input_seq.shape:
+                raise ValueError("write_key_mask must have the same [B,T] shape as input_seq")
+            write_key_mask = write_key_mask.to(device=input_seq.device, dtype=torch.bool)
 
-        for t in range(T):
-            current_input = input_seq[:, t:t+1]
+        read_vec = memory_state.last_read
+        read_confidence = memory_state.last_confidence
+        state = memory_state
+        logits_steps = []
+        recon_steps = []
+        stm_weights_steps = []
+        ltm_weights_steps = []
+        write_weights_steps = []
+        stm_conf_steps = []
+        ltm_conf_steps = []
+        stm_ambiguity_steps = []
+        ltm_ambiguity_steps = []
+        retrieval_confidence_steps = []
 
-            logits, read_key, write_key, write_val, erase, add_gate = self.controller(
-                current_input, read_vec, t
+        beta_read = F.softplus(self.controller.beta_read).clamp(1.0, 30.0)
+        for local_t in range(sequence_length):
+            absolute_t = state.steps
+            current_input = input_seq[:, local_t : local_t + 1]
+            controller_state, read_key, write_key, write_value, write_gate = self.controller(
+                current_input, read_vec, read_confidence,
+                position_offset=absolute_t % self.cfg.model.max_seq_len,
             )
 
-            # 1. READ with Uncertainty
-            beta_r = F.softplus(self.controller.beta_read).clamp(1, 20)
-            read_stm, r_w_stm, conf_stm = self.memory.read(
-                stm_mem, self.memory.stm_adjacency, read_key, beta_r, self.memory.stm_age
+            (
+                read_vec,
+                read_w_stm,
+                read_w_ltm,
+                conf_stm,
+                conf_ltm,
+                read_confidence,
+                state,
+            ) = self.memory.read(state, read_key, beta_read)
+
+            # Snapshot pre-write ambiguity: diagnostics must describe the slots
+            # that actually produced this read, not post-write/post-consolidation state.
+            read_stm_ambiguity = (
+                read_w_stm.mean(dim=1) * state.stm.ambiguity
+            ).sum(dim=-1, keepdim=True)
+            read_ltm_ambiguity = (
+                read_w_ltm.mean(dim=1) * state.ltm.ambiguity
+            ).sum(dim=-1, keepdim=True)
+
+            # Current-token logits see both the retrieved content and its
+            # calibrated reliability; the confidence is not lost to LayerNorm.
+            logits = self.controller.predict(controller_state, read_vec, read_confidence)
+            recon = self.hallucination_head(read_vec)
+
+            # Pair-aware binding: a preceding key token can be buffered and bound
+            # to the payload emitted at the current value token.
+            capture_key = write_key_mask[:, local_t]
+            pending_key = torch.where(
+                capture_key[:, None, None], write_key, state.pending_key
             )
-            read_ltm, r_w_ltm, conf_ltm = self.memory.read(
-                ltm_mem, self.memory.ltm_adjacency, read_key, beta_r, self.memory.ltm_age
+            pending_valid = state.pending_key_valid | capture_key
+            effective_write_key = torch.where(
+                pending_valid[:, None, None], pending_key, write_key
             )
-
-            # Uncertainty-aware fusion
-            conf = (conf_stm + conf_ltm) / 2
-            read_vec = conf.unsqueeze(1) * read_stm + (1 - conf.unsqueeze(1)) * read_ltm
-
-            # 2. WRITE
-            beta_w = F.softplus(self.controller.beta_write).clamp(1, 20)
-            stm_mem, write_w, new_stm_age = self.memory.write(
-                stm_mem, self.memory.stm_adjacency, self.memory.stm_age,
-                self.memory.stm_prev_access_mean, write_key, write_val,
-                erase, add_gate, beta_w, self.memory.stm_decay_rate
+            effective_write_gate = write_gate.mean(dim=-1)
+            state, write_weights = self.memory.write(
+                state,
+                effective_write_key,
+                write_value,
+                effective_write_gate,
+                write_mask=write_mask[:, local_t],
             )
-            self.memory.stm_age = new_stm_age
-
-            # Update Graphs
-            self.memory.stm_adjacency, self.memory.stm_prev_access_mean = self.memory.update_hebbian_graph(
-                write_w, self.memory.stm_adjacency, self.memory.stm_prev_access_mean
+            committed = write_mask[:, local_t]
+            state = type(state)(
+                stm=state.stm,
+                ltm=state.ltm,
+                last_read=state.last_read,
+                last_confidence=state.last_confidence,
+                pending_key=pending_key,
+                pending_key_valid=pending_valid & ~committed,
+                steps=state.steps,
             )
-            self.memory.ltm_adjacency, self.memory.ltm_prev_access_mean = self.memory.update_hebbian_graph(
-                r_w_ltm, self.memory.ltm_adjacency, self.memory.ltm_prev_access_mean
-                )
+            state = self.memory.step_complete(state)
+            read_vec = state.last_read
+            read_confidence = state.last_confidence
 
-            # 3. CONSOLIDATION / DREAMING
-            if t > 0 and t % self.cfg.memory.synthesis_interval == 0:
-                stm_mem = self.memory.synthesize(stm_mem)
-                stm_mem, ltm_mem, self.memory.ltm_adjacency = self.memory.consolidate(
-                    stm_mem, r_w_stm, ltm_mem, self.memory.ltm_adjacency
-                )
-                self.memory.stm_adjacency = self.memory.prune_weak_edges(self.memory.stm_adjacency)
-                self.memory.ltm_adjacency = self.memory.prune_weak_edges(self.memory.ltm_adjacency)
+            logits_steps.append(logits.unsqueeze(1))
+            recon_steps.append(recon.unsqueeze(1))
+            if return_attn:
+                stm_weights_steps.append(read_w_stm.unsqueeze(1))
+                ltm_weights_steps.append(read_w_ltm.unsqueeze(1))
+                write_weights_steps.append(write_weights.unsqueeze(1))
+                stm_conf_steps.append(conf_stm.unsqueeze(1))
+                ltm_conf_steps.append(conf_ltm.unsqueeze(1))
+                stm_ambiguity_steps.append(read_stm_ambiguity.unsqueeze(1))
+                ltm_ambiguity_steps.append(read_ltm_ambiguity.unsqueeze(1))
+                retrieval_confidence_steps.append(read_confidence.unsqueeze(1))
 
-                forget_mask = torch.rand(B, self.cfg.memory.stm_slots, device=device) < 0.05
-                stm_mem = self.memory.active_forget(stm_mem, forget_mask, self.memory.stm_decay_rate)
-                ltm_mem = self.memory.apply_decay(ltm_mem, self.memory.ltm_decay_rate)
-
-            # 4. RECONSTRUCTION
-            recon_vec = self.hallucination_head(read_vec)
-
-            logits_list.append(logits.unsqueeze(1))
-            recon_list.append(recon_vec.unsqueeze(1))
-            
-            # Collect for return_attn
-            read_w_stm_list.append(r_w_stm.unsqueeze(1))
-            read_w_ltm_list.append(r_w_ltm.unsqueeze(1))
-            write_w_list.append(write_w.unsqueeze(1))
-            adj_stm_list.append(self.memory.stm_adjacency.unsqueeze(1))
-            adj_ltm_list.append(self.memory.ltm_adjacency.unsqueeze(1))
-
-        logits = torch.cat(logits_list, dim=1)
-        recon = torch.cat(recon_list, dim=1)
-        
+        logits = torch.cat(logits_steps, dim=1)
+        reconstruction = torch.cat(recon_steps, dim=1)
+        auxiliary = None
         if return_attn:
-            return (
-                logits,
-                recon,
-                (torch.cat(read_w_stm_list, dim=1), torch.cat(read_w_ltm_list, dim=1)),
-                torch.cat(write_w_list, dim=1),
-                (torch.cat(adj_stm_list, dim=1), torch.cat(adj_ltm_list, dim=1))
-            )
+            auxiliary = {
+                "read_weights_stm": torch.cat(stm_weights_steps, dim=1),
+                "read_weights_ltm": torch.cat(ltm_weights_steps, dim=1),
+                "write_weights_stm": torch.cat(write_weights_steps, dim=1),
+                "confidence_stm": torch.cat(stm_conf_steps, dim=1),
+                "confidence_ltm": torch.cat(ltm_conf_steps, dim=1),
+                "ambiguity_stm": torch.cat(stm_ambiguity_steps, dim=1),
+                "ambiguity_ltm": torch.cat(ltm_ambiguity_steps, dim=1),
+                "retrieval_confidence": torch.cat(retrieval_confidence_steps, dim=1),
+            }
 
-        return logits, recon, None
+        if return_state:
+            return logits, reconstruction, auxiliary, state
+        return logits, reconstruction, auxiliary
