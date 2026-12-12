@@ -69,23 +69,23 @@ The basis and residual channel are bounded by configuration. When the basis is f
 
 Let `h` be an observed history and `e` a finite future experiment/continuation. Define its predictive map
 
-\[
+$$
 \Psi_h(e)=P(e\mid h).
-\]
+$$
 
 Two histories are predictively equivalent if
 
-\[
+$$
 h_1\sim h_2 \iff \Psi_{h_1}(e)=\Psi_{h_2}(e)\quad\forall e.
-\]
+$$
 
 Any exact memory must distinguish histories from different equivalence classes. Otherwise identical memory states would have to produce identical predictions for all future experiments, contradicting exactness.
 
 If a new observation `x` arrives, an exact predictive state satisfies
 
-\[
+$$
 P(e\mid h,x)=\frac{P(xe\mid h)}{P(x\mid h)},
-\]
+$$
 
 whenever `P(x|h)>0` and the predictive state contains the required continuation probabilities. This gives an exact recursive update for a fully represented predictive state. RPSM learns an approximation to this object with a neural recurrent core and bounded associative corrections; its current implementation does not explicitly store every continuation probability.
 
@@ -95,9 +95,9 @@ For finite-alphabet weighted sequence models, predictive Hankel matrices connect
 
 Suppose there are `N` arbitrary keys and each can be assigned one of `K` values. There are `K^N` possible key/value tables. If any key may be queried later and all answers must be exact, the memory must distinguish all tables, requiring at least
 
-\[
+$$
 \log_2(K^N)=N\log_2 K
-\]
+$$
 
 bits. Thus an exact fixed-size memory cannot represent arbitrary growing associative tables without assumptions about the data, query distribution, or tolerated error.
 
