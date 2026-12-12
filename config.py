@@ -4,14 +4,33 @@ import torch
 
 @dataclass
 class MemoryConfig:
-    # MOSAIC architecture: explicit address/payload, precision-aware writes,
-    # interference detection and dual-timescale consolidation.
-    architecture: str = "mosaic"
+    # Recursive Predictive-State Memory is the research default. MOSAIC and
+    # Predictive Posterior Memory remain selectable comparison baselines.
+    architecture: str = "rpsm"
     dim: int = 128
     heads: int = 8
     topk: int = 8
     stm_slots: int = 64
     ltm_slots: int = 256
+
+    # Predictive Posterior Memory baseline. Its posterior is exact for the
+    # learned-feature linear-Gaussian key/value model with a Normal-Inverse-
+    # Gamma prior; feature_dim sets the memory-state rank.
+    feature_dim: int = 64
+    prior_variance: float = 1.0
+    prior_shape: float = 2.5
+    prior_predictive_variance: float = 1.0
+    lambda_memory_nll: float = 1e-3
+
+    # Recursive Predictive-State Memory (RPSM).
+    rpsm_basis_slots: int = 64
+    rpsm_residual_slots: int = 8
+    rpsm_match_threshold: float = 0.90
+    rpsm_value_match_threshold: float = 0.55
+    rpsm_surprise_threshold: float = 0.75
+    rpsm_age_penalty: float = 2.0
+    rpsm_counterexample_threshold: float = 0.20
+    rpsm_counterexample_expansion: bool = True
 
     # Associative matching and Bayesian-style online updates.
     match_threshold: float = 0.88
@@ -87,6 +106,8 @@ class TrainConfig:
     lambda_hallucination: float = 0.0
     lambda_graph_sparsity: float = 0.0
     lambda_uncertainty: float = 0.0
+    lambda_closure: float = 0.10
+    lambda_basis_rate: float = 0.005
     patience: int = 5
     use_wandb: bool = False
     mixed_precision: bool = False
@@ -95,7 +116,7 @@ class TrainConfig:
     world_size: int = 1
     num_workers: int = 0
     log_interval: int = 50
-    save_path: str = "checkpoints/mosaic_memnet.pt"
+    save_path: str = "checkpoints/rpsm_memnet.pt"
 
 
 @dataclass
