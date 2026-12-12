@@ -7,9 +7,9 @@
 
 Let `H_t` be the history available before time `t`, `X_t` the next observed event, `Q` a future query/experiment, and `Y` its answer. A memory encoder produces a state `M_t = E(H_t)` and a recurrent updater produces
 
-\[
+$$
 M_{t+1}=U(M_t,X_t).
-\]
+$$
 
 The aim is to minimize predictive information lost by compression while ensuring that the compressed state remains useful after further updates. A representation that predicts current queries but cannot be updated correctly may merge histories that will become distinguishable later.
 
@@ -26,23 +26,23 @@ These properties are distinct. RPSM is a learned approximation to them, not an e
 
 Let `E` be a set of finite future experiments/continuations and define
 
-\[
+$$
 \Psi_h(e)=P(e\mid h),\qquad e\in E.
-\]
+$$
 
 Define predictive equivalence by
 
-\[
+$$
 h_1\sim h_2\iff \Psi_{h_1}(e)=\Psi_{h_2}(e)\quad\forall e\in E.
-\]
+$$
 
 ### Proposition 1 — every exact memory refines predictive equivalence
 
 If a deterministic memory representation `M(h)` is exact for every experiment in `E`, then
 
-\[
+$$
 M(h_1)=M(h_2)\implies h_1\sim h_2.
-\]
+$$
 
 **Proof.** Suppose `M(h_1)=M(h_2)`. A predictor that receives only the memory state and an experiment must return the same output distribution for both histories. Exactness then gives `P(e|h_1)=P(e|h_2)` for every `e` in `E`, hence `h_1~h_2`. `□`
 
@@ -52,10 +52,10 @@ The quotient space of histories by `~` is therefore the minimal exact predictive
 
 Assume the state stores all probabilities `S_h(e)=P(e|h)` for continuations `e` in a set closed under prefixing by any possible new observation `x`. For `P(x|h)>0`, the chain rule gives
 
-\[
+$$
 S_{hx}(e)=P(e\mid h,x)=\frac{P(xe\mid h)}{P(x\mid h)}
 =\frac{S_h(xe)}{S_h(x)}.
-\]
+$$
 
 This defines an exact update operator on the full predictive state. If observations are action-conditioned, the test set and update operator must include the actions/controls as well as observations; ordinary passive next-token prediction is the special case without external actions.
 
@@ -65,9 +65,9 @@ This result is exact but does not by itself provide a compact neural parameteriz
 
 For a finite alphabet and a weighted sequence process, define a predictive Hankel matrix indexed by prefixes `u` and suffixes `v`:
 
-\[
+$$
 H(u,v)=P(uv).
-\]
+$$
 
 For rational formal series / weighted automata under the standard finite-rank assumptions, the rank of the Hankel matrix characterizes the minimal dimension of a linear realization. This gives an exact complexity notion for that restricted class of processes.
 
@@ -77,9 +77,9 @@ It does **not** prove that arbitrary natural-language histories admit a small ex
 
 Consider `N` keys and `K` possible values. The number of possible deterministic mappings is `K^N`. If every mapping must be recoverable exactly by future queries, distinct mappings require distinct memory states. Therefore at least
 
-\[
+$$
 \log_2(K^N)=N\log_2K
-\]
+$$
 
 bits are necessary. This simple lower bound rules out a fixed-size exact memory for arbitrary unbounded key/value histories. Any practical fixed-size design must assume structure, restrict the query set, tolerate error, or evict information.
 
@@ -87,24 +87,28 @@ bits are necessary. This simple lower bound rules out a fixed-size exact memory 
 
 Let `P_t(.|H_{<t})` be the true next-event conditional and `Q_t(.|M_{t-1},X_{<t})` be the approximation induced by the recurrent memory. Suppose for each step
 
-\[
-\mathbb E_{H_{<t}}\left[
-D_{KL}\big(P_t(\cdot\mid H_{<t})\Vert Q_t(\cdot\mid M_{t-1},X_{<t})\big)
-\right]\leq\epsilon_t,
-\]
+$$
+\mathbb{E}_{H_{<t}} \left[
+D_{\mathrm{KL}}\left(
+P_t(\cdot\mid H_{<t})
+\;\Vert\;
+Q_t(\cdot\mid M_{t-1},X_{<t})
+\right)
+\right] \le \epsilon_t,
+$$
 
 where the expectation is under the true history distribution and both conditionals are evaluated on the same prefixes. By the chain rule for KL, the expected joint-sequence KL over horizon `T` is bounded by
 
-\[
+$$
 \mathbb E\left[D_{KL}(P(X_{1:T})\Vert Q(X_{1:T}))\right]
 \leq\sum_{t=1}^T\epsilon_t.
-\]
+$$
 
 Applying Pinsker to the corresponding joint distributions gives a total-variation bound no larger than
 
-\[
+$$
 \sqrt{\frac12\sum_{t=1}^T\epsilon_t}.
-\]
+$$
 
 This is a distribution-averaged finite-horizon statement. It does not imply a uniform guarantee for unseen adversarial queries, distribution shift, or an inaccurately estimated teacher.
 
@@ -144,9 +148,9 @@ This is inspired by counterexample-guided abstraction refinement, but it is not 
 
 For a normal RPSM batch the objective is
 
-\[
+$$
 L=L_{task}+\lambda_c L_{closure}+\lambda_r L_{basis}.
-\]
+$$
 
 For a paired counterfactual batch, task and closure losses are averaged over both branches.
 
