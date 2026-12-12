@@ -1,130 +1,223 @@
-# MOSAIC — Research Notes
+# Research Notes: Recursive Predictive-State Memory (RPSM)
 
-## Executive hypothesis
+**Status:** experimental architecture and mathematical programme.  
+**Do not interpret this document as a claim of a proven research breakthrough or state-of-the-art performance.**
 
-A memory system should distinguish **address match**, **payload compatibility**, **uncertainty**, and **unique retrieval contribution**. A slot that is repeatedly activated is not necessarily valuable: it may be redundant, ambiguous, stale or harmful. MOSAIC tests whether an explicit key/value representation plus conflict-aware precision updates and leave-one-slot-out influence can improve retention and memory efficiency at a fixed capacity.
+## 1. Problem statement
 
-This is a candidate research direction, not a verified breakthrough. Component-level prior art exists for test-time memory updates, Bayesian importance, associative key/value storage, confidence estimation and memory consolidation.
-
-## Architecture in this revision
-
-### 1. Content-anchored, context-refined addresses
-
-The controller forms a shared address for reading and writing:
-
-\[k_t = W_c e(x_t) + \sigma(g) W_h h_t, \quad g_{init}=-2.\]
-
-The content projection is the stable anchor; a lower-gain context residual allows contextual disambiguation without making the same token's address depend entirely on the current controller state. Query and write use the same address, avoiding a train/write vs. read projection mismatch. This needs ablation against content-only and context-only addressing.
-
-### 2. Per-slot state
-
-For every STM/LTM slot `i`, the state contains:
-
-- key mean \(k_i\), payload mean \(v_i\);
-- per-dimension key and value precisions \(P_i^k, P_i^v\);
-- occupancy, age, EMA counterfactual influence and ambiguity.
-
-Unlike an opaque combined vector, this representation gives separate control over addressing and returned content.
-
-### 3. Precision-aware write update
-
-For a compatible address/payload pair, an observation with precision \(P_{obs}\) updates each dimension using:
+Let `H_t` be the history available before time `t`, `X_t` the next observed event, `Q` a future query/experiment, and `Y` its answer. A memory encoder produces a state `M_t = E(H_t)` and a recurrent updater produces
 
 \[
-\kappa_i = P_{obs}/(P_i+P_{obs}),\qquad
-\mu_i' = \mu_i + \kappa_i(x-\mu_i),\qquad
-P_i'=P_i+P_{obs}.
+M_{t+1}=U(M_t,X_t).
 \]
 
-For a new address, an empty slot is allocated; if the address is close but the payload is incompatible, a new slot is allocated rather than destructively overwriting the old value. The original slot and the new slot both receive ambiguity metadata.
+The aim is to minimize predictive information lost by compression while ensuring that the compressed state remains useful after further updates. A representation that predicts current queries but cannot be updated correctly may merge histories that will become distinguishable later.
 
-**Hypothesis:** conflict splitting reduces destructive interference when keys collide or when a fact changes over time.
+The desired exact properties are:
 
-**Failure condition:** at equal capacity, conflict splitting does not improve exact-match accuracy or calibration, or the extra duplicates reduce useful capacity more than they improve retention.
+1. **Predictive sufficiency:** all future experiments of interest have the same conditional distribution given the full history or memory state.
+2. **Update closure:** the sufficient state can be updated after a new observation without recovering the original history.
+3. **Controlled approximation:** any predictive error is measured at each update and related to finite-horizon sequence error.
+4. **Capacity constraint:** the memory footprint is bounded or grows according to a declared capacity policy.
 
-### 4. Retrieval and uncertainty
+These properties are distinct. RPSM is a learned approximation to them, not an exact construction for arbitrary language streams.
 
-Sparse top-k retrieval uses cosine address match, log precision and ambiguity penalty:
+## 2. Predictive equivalence and minimum exact state
+
+Let `E` be a set of finite future experiments/continuations and define
 
 \[
-s_i(q)=\beta\cos(q,k_i)+\eta\log P_i-\lambda_a A_i.
+\Psi_h(e)=P(e\mid h),\qquad e\in E.
 \]
 
-Confidence is a product of (a) attention concentration within the selected top-k, (b) a full-bank best-vs-second-best retrieval-score margin, (c) positive address evidence, (d) precision of the selected records, and (e) an exponential ambiguity penalty. The full-bank margin matters when `topk=1`: a single selected item has softmax weight 1 even if another address is nearly tied. Precision is query-local so unrelated uncertain slots do not lower confidence for a clean match. STM/LTM outputs are fused proportionally to confidence, and the bounded confidence scalar is explicitly fed to both the prediction head and the next recurrent controller step.
-
-**Hypothesis:** ambiguous or poorly supported retrieval should be less confident than a clean unique match, including when the configured sparse retrieval has `topk=1`; an explicit confidence channel should let the predictor learn to discount ambiguous content.
-
-**Failure condition:** confidence does not predict answer correctness or does not improve risk-coverage, Brier score or expected calibration error over simpler confidence baselines; alternatively, the predictor ignores the confidence feature.
-
-### 5. Leave-one-slot-out representation influence
-
-For each queried slot, compute the read after removing that slot and renormalizing remaining attention. Its counterfactual influence is:
+Define predictive equivalence by
 
 \[
-I_i=w_i\,\|r-r_{-i}\|\,\max(0,\cos(q,k_i)).
+h_1\sim h_2\iff \Psi_{h_1}(e)=\Psi_{h_2}(e)\quad\forall e\in E.
 \]
 
-The EMA of this influence replaces raw access frequency in consolidation utility. Slots that are used but redundant should receive less credit than slots that uniquely affect the retrieved representation.
+### Proposition 1 — every exact memory refines predictive equivalence
 
-**Important limitation:** this is not a counterfactual task-loss metric. It does not prove that removing a memory worsens the model's final answer. A stronger future experiment should estimate downstream loss deltas using supervised labels or a learned value estimator, with the additional compute explicitly measured.
+If a deterministic memory representation `M(h)` is exact for every experiment in `E`, then
 
-**Hypothesis:** representation-influence consolidation preserves a more diverse set of useful traces than frequency-only or similarity-only consolidation.
+\[
+M(h_1)=M(h_2)\implies h_1\sim h_2.
+\]
 
-**Failure condition:** it offers no advantage over frequency/recency at matched memory budget, or introduces unacceptable compute/latency overhead.
+**Proof.** Suppose `M(h_1)=M(h_2)`. A predictor that receives only the memory state and an experiment must return the same output distribution for both histories. Exactness then gives `P(e|h_1)=P(e|h_2)` for every `e` in `E`, hence `h_1~h_2`. `□`
 
-### 6. Dual timescale memory
+The quotient space of histories by `~` is therefore the minimal exact predictive state, up to invertible relabelling, when the experiment set is fixed and its predictive distributions are representable. It can still be infinite or intractably large.
 
-STM receives online writes. High-utility traces are merged into LTM through the same precision-aware update. The memory state is passed explicitly through the forward call; it is no longer hidden in mutable module attributes. This isolates streams/batch items and enables chunked inference.
+## 3. Exact recursive update of a predictive state
 
-## Relation to prior art (known as of 9 Dec 2026)
+Assume the state stores all probabilities `S_h(e)=P(e|h)` for continuations `e` in a set closed under prefixing by any possible new observation `x`. For `P(x|h)>0`, the chain rule gives
 
-- **Titans (NeurIPS 2025)**: neural long-term memory, surprise-based writing, momentum and adaptive forgetting. MOSAIC does not claim surprise-driven writing as new.
-- **MIRAS (Google Research, Dec 2025)**: a framework for online memory update/forgetting design choices. MOSAIC should be compared against MIRAS-style update families.
-- **Palimpsa (ICML 2026)**: Bayesian metaplasticity addresses interference and stability/plasticity in attention-based associative memory. MOSAIC's precision state and conflict splitting are directly adjacent; the difference must be established experimentally, not asserted.
-- **GradMem (ICML 2026)**: context-to-memory writing by test-time gradient descent and iterative reconstruction. MOSAIC uses forward online state updates instead; a fair comparison is needed.
-- **MemForest (2026)**: temporal indexing and efficient memory lifecycle for long-running LLM agents. It operates at a different system granularity but is relevant for system-level comparisons.
-- **ERMAR (ACL 2026)** applies relevance ranking and pointwise reranking to key/value memory with historical usage signals. MOSAIC does not yet include a learned reranker; the proposed distinction is local ambiguity calibration and branch-preserving conflicting payloads, which must be tested against ranked retrieval.
-- **Long-horizon agent memory** increasingly combines episodic records with structured relational memory. MOSAIC is currently a vector-memory architecture, not a semantic/relational fact store.
+\[
+S_{hx}(e)=P(e\mid h,x)=\frac{P(xe\mid h)}{P(x\mid h)}
+=\frac{S_h(xe)}{S_h(x)}.
+\]
 
-References:
+This defines an exact update operator on the full predictive state. If observations are action-conditioned, the test set and update operator must include the actions/controls as well as observations; ordinary passive next-token prediction is the special case without external actions.
 
-1. Titans: https://proceedings.neurips.cc/paper_files/paper/2025/hash/a4ca07aa108036f80cbb5b82285fd4b1-Abstract-Conference.html
-2. MIRAS overview: https://research.google/blog/titans-miras-helping-ai-have-long-term-memory/
-3. Palimpsa: https://proceedings.mlr.press/v306/bonnet26a.html
-4. GradMem: https://proceedings.mlr.press/v306/kuratov26a.html
-5. MemForest: https://arxiv.org/abs/2605.23986
-6. ERMAR: https://aclanthology.org/2026.acl-long.162/
+This result is exact but does not by itself provide a compact neural parameterization. The state may need infinitely many continuation probabilities, and the update is only closed if the representation retains every required `S_h(xe)` and the denominator is nonzero.
 
-## Required ablations
+## 4. Predictive Hankel rank and restricted finite-dimensional models
 
-| Variant | Content/context address | Precision state | Conflict split | Full-bank margin + confidence channel | Consolidation signal | Dual timescale |
-|---|---:|---:|---:|---|---:|
-| A: cosine KV | content-only | no | no | no | none | no |
-| B: precision-only | content-only | yes | no | no | none | no |
-| C: split-only | content-only | no | yes | no | none | no |
-| D: influence-only | content-only | no | no | no | leave-one-out | no |
-| E: dual-store baseline | content-only | optional | no | no | access frequency | yes |
-| F: split + precision | content/context | yes | yes | no | access frequency | yes |
-| G: calibrated conflict memory | content/context | yes | yes | yes | access frequency | yes |
-| H: full MOSAIC | content/context | yes | yes | yes | leave-one-out | yes |
+For a finite alphabet and a weighted sequence process, define a predictive Hankel matrix indexed by prefixes `u` and suffixes `v`:
 
-For a publication-quality study, all variants must share the same controller, parameter count where possible, effective memory capacity, optimizer, training tokens and evaluation queries.
+\[
+H(u,v)=P(uv).
+\]
 
-## Experimental protocol
+For rational formal series / weighted automata under the standard finite-rank assumptions, the rank of the Hankel matrix characterizes the minimal dimension of a linear realization. This gives an exact complexity notion for that restricted class of processes.
 
-1. **Mechanism correctness:** unit tests for empty read, sparse normalized weights, exact address, compatible updates, conflicts, batch isolation, streaming state and consolidation.
-2. **Synthetic associative recall:** the repository now supports multiple queries over one stored support set, but remains a compact local analogue rather than canonical MQAR. Next sweep variable key counts, query counts, random distractors, query delays, key collisions, value changes and loads beyond STM capacity; then reproduce the canonical MQAR protocol.
-3. **Continual-learning stress:** sequential tasks with recurring keys, context-conditioned conflicting values and distribution shifts. Measure backward/forward transfer and forgetting.
-4. **Long-context evaluations:** MQAR first; then LongMemEval/LoCoMo only after implementing appropriate text extraction, temporal/relational memory and a common LLM backbone.
-5. **Metrics:** exact match/accuracy, F1, Brier score, ECE, risk-coverage, retrieval hit@k, write/merge/split counts, active slots, bytes per token, latency and peak memory.
-6. **Statistical discipline:** at least five independent seeds, report mean and standard deviation or confidence intervals, retain failed runs, and compare at equal memory/token budgets.
+It does **not** prove that arbitrary natural-language histories admit a small exact finite-dimensional state. Nor does an empirical low rank on a sampled matrix certify low rank over all possible strings. In practical systems one estimates a truncated rank on a finite sample and obtains an approximation, not a universal exact state.
 
-## What has actually been run in this revision
+## 5. No finite universal exact memory for arbitrary associative tables
 
-- Unit/integration tests: 22 tests pass with `python -m pytest -q` in the development environment.
-- Static syntax check: `python -m compileall -q .` completes successfully.
-- Mechanism microbenchmark: 48 clean noisy-key lookups returned 100% top-1 for both cosine-only and MOSAIC (an intentionally easy parity check, not a gain); the deliberately conflicting write split into two slots and reduced confidence from approximately 0.667 to 0.0000085. Repeating an already-stored conflicting payload variant reuses the second slot rather than allocating a third.
-- Before the multi-query extension, a small 100-update CPU single-query associative-recall probe (one seed, 3 pairs, delay 4, vocabulary 12, 16-dimensional controller) reached 13.75% validation accuracy over 320 queries versus a nominal 10% random choice among ten value symbols. This is near chance and is not reliable evidence of learning; the new multi-query mode needs its own multi-seed evaluation.
-- One 30-step CPU smoke run at the default model width also completed end-to-end but remained near chance. This verifies execution only, **not** convergence or superiority.
+Consider `N` keys and `K` possible values. The number of possible deterministic mappings is `K^N`. If every mapping must be recoverable exactly by future queries, distinct mappings require distinct memory states. Therefore at least
 
-No external benchmark or claim of improved accuracy is made.
+\[
+\log_2(K^N)=N\log_2K
+\]
+
+bits are necessary. This simple lower bound rules out a fixed-size exact memory for arbitrary unbounded key/value histories. Any practical fixed-size design must assume structure, restrict the query set, tolerate error, or evict information.
+
+## 6. Finite-horizon approximation bound
+
+Let `P_t(.|H_{<t})` be the true next-event conditional and `Q_t(.|M_{t-1},X_{<t})` be the approximation induced by the recurrent memory. Suppose for each step
+
+\[
+\mathbb E_{H_{<t}}\left[
+D_{KL}\big(P_t(\cdot\mid H_{<t})\Vert Q_t(\cdot\mid M_{t-1},X_{<t})\big)
+\right]\leq\epsilon_t,
+\]
+
+where the expectation is under the true history distribution and both conditionals are evaluated on the same prefixes. By the chain rule for KL, the expected joint-sequence KL over horizon `T` is bounded by
+
+\[
+\mathbb E\left[D_{KL}(P(X_{1:T})\Vert Q(X_{1:T}))\right]
+\leq\sum_{t=1}^T\epsilon_t.
+\]
+
+Applying Pinsker to the corresponding joint distributions gives a total-variation bound no larger than
+
+\[
+\sqrt{\frac12\sum_{t=1}^T\epsilon_t}.
+\]
+
+This is a distribution-averaged finite-horizon statement. It does not imply a uniform guarantee for unseen adversarial queries, distribution shift, or an inaccurately estimated teacher.
+
+## 7. RPSM implementation
+
+The current implementation uses:
+
+### 7.1 Recurrent core
+
+A GRUCell updates the learned state on every observed event. The current controller state and previous memory read are projected into a recurrent update. An innovation vector compares the incoming event representation to a learned prediction from the previous core state.
+
+### 7.2 Adaptive associative basis
+
+Each head has a bounded bank of key/value traces. Retrieval uses normalized key similarity, an age penalty, and sparse top-k weights. Writing merges a compatible key/value pair, allocates a new slot when a key matches but the value conflicts, or evicts the least-supported slot when capacity is exhausted.
+
+### 7.3 Residual ring
+
+Large prediction innovations and evicted trace aggregates can be stored in a bounded ring. This is a lossy residual channel; it cannot guarantee recovery of everything evicted.
+
+### 7.4 Predictive-closure distillation
+
+At each position, the student predicts using its recurrent memory state. A causal full-context teacher uses the same Transformer controller weights but processes the prefix with a causal mask and zero external-memory read. The stop-gradient teacher distribution is compared to the student distribution by KL divergence.
+
+The teacher is a reference model, not ground truth. It is only as good as the shared Transformer controller and its training. Closure KL is therefore a distillation surrogate, not a direct estimate of the true conditional distribution.
+
+### 7.5 Counterexample-guided basis refinement
+
+When teacher/student KL exceeds a threshold on supervised positions, the probability residual is projected into the memory value dimension and inserted as a forced expansion trace. A separate method `find_counterexample` searches a supplied finite token set (all vocabulary IDs by default) for the token with maximum disagreement against the full-context teacher. `refine_with_counterexample` inserts the corresponding correction if the threshold is exceeded.
+
+This is inspired by counterexample-guided abstraction refinement, but it is not a formal CEGAR algorithm: the query search is finite, the correction is learned, the basis is bounded, and eviction can remove earlier traces.
+
+### 7.6 Paired counterfactual training
+
+`CounterfactualBranchingDataset` returns one support prefix and two different updates to the same key. `MemNet.forward_counterfactual_branches` processes the prefix once, clones the state, and runs both branches independently. Both branches receive the same future query keys. The training objective averages task losses and closure losses across branches. This explicitly tests that alternate futures remain separate after a shared past.
+
+## 8. Training objective
+
+For a normal RPSM batch the objective is
+
+\[
+L=L_{task}+\lambda_c L_{closure}+\lambda_r L_{basis}.
+\]
+
+For a paired counterfactual batch, task and closure losses are averaged over both branches.
+
+`L_closure` is the masked tokenwise KL from the causal full-context teacher to the memory-conditioned student. `L_basis` is the fraction of active basis slots at the end of the sequence. It is a simple occupancy penalty, **not** a direct estimate of mutual information, entropy, or optimal rate-distortion.
+
+The training code reports task loss separately from the combined objective so validation task loss is not confused with auxiliary regularization.
+
+## 9. Falsifiable hypotheses
+
+### H1 — update closure
+
+At the same memory budget, RPSM trained with closure supervision should have lower future-query KL after sequences of updates than the same model with `lambda_closure=0`.
+
+**Falsification:** no statistically meaningful reduction over multiple seeds and multiple update depths, or an increase in downstream task error.
+
+### H2 — counterfactual branch separation
+
+Given a shared prefix and two conflicting updates, the two forked states should maintain distinct predictions for the changed key while preserving predictions for unchanged keys.
+
+**Falsification:** branch predictions collapse, cross-contaminate, or degrade unchanged-key recall compared with independent full-context references.
+
+### H3 — counterexample-guided refinement
+
+Searching a candidate query set for maximum teacher/student divergence and applying a bounded correction should reduce divergence on held-out queries from the same predictive distinction.
+
+**Falsification:** improvement is limited to the exact selected token, fails to transfer to related held-out queries, or causes interference on unrelated queries.
+
+### H4 — adaptive capacity
+
+Allowing basis expansion when closure residuals are large should improve quality at a given average active-slot budget compared with fixed-capacity/no-expansion controls.
+
+**Falsification:** no improvement over matched compute/memory, or gains disappear after accounting for the extra slots/updates.
+
+### H5 — residual utility
+
+A bounded residual ring should reduce the damage from basis eviction on repeated or delayed retrieval.
+
+**Falsification:** no measurable improvement versus eviction without residual storage at equal state bytes.
+
+## 10. Required experimental protocol
+
+A credible architecture comparison must include:
+
+- matched training data, sequence lengths, optimizer schedule, parameter budgets, and ideally measured FLOPs;
+- at least five independent seeds for pilot work, with more seeds for final claims;
+- mean, standard deviation, confidence intervals, and per-seed outputs;
+- validation on held-out key/value combinations and held-out update sequences;
+- increasing delay, number of pairs, number of updates, and branching factor;
+- full-context Transformer as an information upper reference;
+- limited-context Transformer, MOSAIC, PPM, and available modern memory baselines;
+- ablations for closure loss, counterexample expansion, residual ring, basis size, and branch training;
+- latency and actual state bytes, not just slot counts.
+
+Current validation is an integration/mechanism check only. No state-of-the-art or general superiority claim is supported yet.
+
+## 11. Literature pointers
+
+These works establish related foundations; the RPSM implementation should not be described as having invented predictive-state representations, Hankel-rank theory, RLS, or counterexample-guided refinement.
+
+1. Littman & Sutton, **Predictive Representations of State** (NeurIPS 2001): https://proceedings.neurips.cc/paper_files/paper/2001/hash/1e4d36177d71bbb3558e43af9577d70e-Abstract.html
+2. Singh, James & Rudary, **Learning Predictive State Representations** (ICML 2003): https://mlanthology.org/icml/2003/singh2003icml-learning/
+3. Balle et al., **Spectral Learning of General Weighted Automata via Constrained Matrix Completion** (NeurIPS 2012): https://proceedings.neurips.cc/paper_files/paper/2012/file/700fdb2ba62d4554dc268c65add4b16e-Paper.pdf
+4. NeurIPS 2022, **Neural Abstractions** (related learned state abstraction work): https://proceedings.neurips.cc/paper_files/paper/2022
+5. CEGAR is a general verification/refinement methodology; RPSM only borrows the high-level counterexample-driven refinement pattern and does not inherit formal verification guarantees.
+
+## 12. Honest status
+
+- Predictive equivalence and the update identity are exact mathematical statements under their stated definitions.
+- The finite-rank/Hankel result applies to restricted weighted-sequence models.
+- The sequence KL bound requires the stated conditional-KL assumptions under the same true prefix distribution.
+- The current RPSM code is a learned approximation, not an exact minimal predictive state.
+- The finite-vocabulary search is exhaustive only over the supplied candidates.
+- The paired branch task is a synthetic research benchmark, not a real-world memory benchmark.
+- Passing tests proves tested implementation invariants, not scientific superiority.

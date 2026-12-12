@@ -1,314 +1,303 @@
-# Memory Is All You Need
+# Memory Is All You Need — Recursive Predictive-State Memory
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.4%2B-ee4c2c.svg)](https://pytorch.org/)
-[![Tests](https://img.shields.io/badge/tests-pytest-informational.svg)](tests/)
+This research branch implements **Recursive Predictive-State Memory (RPSM)** as the default memory backend for a memory-augmented Transformer. The previous **MOSAIC** and **Predictive Posterior Memory (PPM)** implementations remain available as comparison baselines.
 
-> **MOSAIC-MemNet — Multi-timescale, Online, Sparse Associative and Interference-Calibrated Memory**
+The central research question is not simply how to store more tokens. It is:
 
-This repository is an experimental research implementation of a Transformer controller backed by an explicit, online key/value memory. The current default architecture is **MOSAIC**. It replaces the first prototype's single-vector memory slots with separate address and payload representations, precision-aware writes, conflict handling and utility-guided consolidation.
+> How can a bounded recurrent state preserve the information from the observed history that is needed to predict relevant future continuations, while remaining correctly updateable when new events arrive?
 
-The goal is to investigate a specific hypothesis:
+RPSM is an experimental, learned approximation to a recursively updated predictive state. It is not claimed to be an exact or universally optimal finite-memory solution for arbitrary data streams.
 
-> A finite neural memory can retain more *useful and distinguishable* information when it tracks uncertainty and address/payload conflicts, rather than treating every slot as an equally reliable vector.
+## What is included
 
-This is a research hypothesis, not a claim that the implementation is novel, state of the art, or already superior to published systems. The current benchmarks are synthetic mechanism tests; broad language-model evaluation remains future work.
+- **RPSM backend** (`model/rpsm.py`): recurrent predictive core, bounded adaptive key/value basis, bounded residual ring, uncertainty/confidence signal, and forkable state.
+- **Predictive-closure training** (`model/memnet.py`): a causal full-context teacher is distilled into the memory-conditioned online student.
+- **Counterexample-guided refinement**: teacher/student disagreement can create a bounded correction entry in the predictive basis.
+- **Finite candidate search**: `MemNet.find_counterexample()` exhaustively evaluates a supplied finite set of candidate next tokens and returns the highest-disagreement candidate.
+- **Paired counterfactual training** (`data/counterfactual_branching.py`): one shared support prefix is encoded once, the state is forked, and two mutually exclusive updates are learned against identical queries.
+- **Streaming support**: pass the returned state to the next `MemNet.forward()` call to continue a sequence without replaying the prefix.
+- **MOSAIC and PPM baselines**: select with `--architecture mosaic` or `--architecture predictive_bayes`.
+- **Tests and mechanism benchmark**: streaming equivalence, branch isolation, gradients, bounded state, posterior checks, and baseline smoke coverage.
 
----
+## Architecture overview
 
-## 1. Architecture
-
-```mermaid
-flowchart TD
-    X[Input token] --> C[Transformer controller]
-    R[Previous read state] --> C
-    C --> Q[Query key]
-    C --> WK[Write address]
-    C --> WV[Write payload]
-    Q --> S[Fast episodic STM]
-    Q --> L[Slow consolidated LTM]
-    S --> F[Confidence-weighted fusion]
-    L --> F
-    F --> Y[Current-token prediction]
-    F --> R2[Next controller state]
-    WK --> W[Precision-aware writer]
-    WV --> W
-    W --> S
-    S --> CF[Leave-one-slot-out influence]
-    CF --> U[Memory utility estimate]
-    U --> K[Utility-guided consolidation]
-    K --> L
+```text
+                  observed token / event
+                           |
+                           v
+                 Transformer controller
+                           |
+              +------------+-------------+
+              |                          |
+              v                          v
+       read address                 write address/value
+              |                          |
+              v                          v
+       RPSM retrieval <--------- RPSM state update
+              |                 - recurrent predictive core
+              |                 - adaptive key/value basis
+              |                 - surprise residual ring
+              v                          |
+       memory-conditioned prediction    |
+              |                          |
+              +------------+-------------+
+                           |
+                 task prediction loss
+                           |
+        causal full-context teacher (training only)
+                           |
+                predictive-closure KL
+                           |
+           counterexample-guided refinement
 ```
 
-### 1.1 Content-anchored, context-refined addressing
+### RPSM state
 
-The controller creates one shared read/write address:
+For each batch element the state contains:
 
-\[
-k_t = W_c e(x_t) + \sigma(g) W_h h_t, \qquad g_{init}=-2.
-\]
+- `core`: recurrent predictive state;
+- `basis_keys`, `basis_values`, `basis_active`: bounded associative basis;
+- `basis_age`, `basis_usage`: simple retrieval/eviction statistics;
+- `residual_keys`, `residual_values`, `residual_active`: bounded ring for high-surprise innovations and evicted traces;
+- `last_read`, `last_confidence`: feedback to the controller;
+- `pending_key`, `pending_key_valid`: bind a key token to a following value token;
+- `steps`, `counterexamples`: stream position and refinement count.
 
-The content term keeps lookup stable when the same token is encountered after a different history; the smaller learned context residual can separate context-dependent meanings. Read and write use the same address projection, reducing address drift between storage and retrieval. This is a design hypothesis, not a guarantee that contexts are always separable.
+The basis and residual channel are bounded by configuration. When the basis is full, an eviction policy chooses a weakly supported entry; its aggregate trace can be passed to the residual ring. This is a practical bounded approximation, not lossless compression.
 
-### 1.2 Explicit address/payload separation
+## Mathematical formulation
 
-Each slot stores distinct vectors:
-
-- `keys`: what should activate this record;
-- `values`: what should be returned after activation.
-
-This makes associative storage explicit. The first prototype stored both roles in one slot vector, which made it difficult to reason about key collisions and payload updates independently.
-
-### 1.3 Precision-aware online writes
-
-Each slot stores per-dimension key and value precision. A compatible new observation is blended using a Kalman-style gain:
+Let `h` be an observed history and `e` a finite future experiment/continuation. Define its predictive map
 
 \[
-\kappa = \frac{P_{obs}}{P_{old}+P_{obs}},\qquad
-\mu' = \mu + \kappa(x-\mu),\qquad
-P' = P_{old}+P_{obs}.
+\Psi_h(e)=P(e\mid h).
 \]
 
-The writer merges an observation only when both its address and payload are sufficiently compatible. If the address is similar but the payload is inconsistent, MOSAIC allocates a separate trace and increases ambiguity metadata for the colliding records. When the bank is full, an eviction score balances accumulated read influence, precision and age.
-
-This is inspired by the stability/plasticity and uncertainty themes in Bayesian memory and test-time learning research; it is not presented as a new Bayesian filtering algorithm.
-
-### 1.4 Sparse retrieval with explicit uncertainty
-
-For each memory head, retrieval ranks occupied slots using a score of the form:
+Two histories are predictively equivalent if
 
 \[
-s_i(q)=\beta\,\cos(q,k_i)
- + \eta\log P_i
- - \lambda_a A_i,
+h_1\sim h_2 \iff \Psi_{h_1}(e)=\Psi_{h_2}(e)\quad\forall e.
 \]
 
-where `P_i` summarizes key/value precision and `A_i` is an ambiguity estimate. Only the top-k candidates participate in the read.
+Any exact memory must distinguish histories from different equivalence classes. Otherwise identical memory states would have to produce identical predictions for all future experiments, contradicting exactness.
 
-Confidence combines five signals: (1) concentration within the selected top-k, (2) the margin between the best and second-best retrieval scores across the *entire active bank*, (3) positive address evidence, (4) precision of the selected records, and (5) an exponential ambiguity penalty. Precision is query-local: unrelated low-precision slots do not reduce confidence in a well-supported match.
-
-STM and LTM reads are fused in proportion to their confidence, and the bounded aggregate confidence is exposed as a separate scalar feature. It is passed both to the current prediction head and into the next recurrent controller step. This matters because a LayerNorm'd read vector alone does not reliably communicate how uncertain its source was. An empty bank returns a zero vector and zero confidence rather than an invalid softmax.
-
-### 1.5 Counterfactual influence for consolidation
-
-A simple access count rewards frequently activated slots, including redundant ones. MOSAIC instead estimates a leave-one-slot-out effect. For each retrieved slot, it compares the full read with the read that would remain if that slot were removed and the remaining attention weights renormalized:
+If a new observation `x` arrives, an exact predictive state satisfies
 
 \[
-I_i = w_i\,\|r-r_{-i}\|\,\max(0,\cos(q,k_i)).
+P(e\mid h,x)=\frac{P(xe\mid h)}{P(x\mid h)},
 \]
 
-The exponentially averaged influence estimate is used as the slot's utility signal. STM records with sufficient utility are copied/merged into LTM using the same precision-aware writer. This is a representation-level counterfactual influence estimate, **not** a true downstream task-loss counterfactual or causal attribution score.
+whenever `P(x|h)>0` and the predictive state contains the required continuation probabilities. This gives an exact recursive update for a fully represented predictive state. RPSM learns an approximation to this object with a neural recurrent core and bounded associative corrections; its current implementation does not explicitly store every continuation probability.
 
-### 1.6 Pair-bound writes
+For finite-alphabet weighted sequence models, predictive Hankel matrices connect finite linear state dimension to matrix rank. This is a useful exact theory for restricted process classes, not a proof that natural-language histories have a small finite rank.
 
-Some tasks provide a key and its value in consecutive positions. The model supports a `write_key_mask`: the key representation is buffered, then bound to the payload emitted at the next `write_mask` position. Single-token payload tasks can use `write_mask` alone.
+### Why no universal finite memory exists
 
-### 1.7 Streaming state
+Suppose there are `N` arbitrary keys and each can be assigned one of `K` values. There are `K^N` possible key/value tables. If any key may be queried later and all answers must be exact, the memory must distinguish all tables, requiring at least
 
-`MemNet.forward(..., return_state=True)` returns a `MOSAICState`, including the previous read vector, its confidence, the pending pair key and both memory banks. Pass that state to the next call to continue the same stream. Call `state.detach()` between chunks when truncated backpropagation through time is desired. For chunks longer than `max_seq_len`, the learned positional embedding table is reused cyclically; the memory state itself is not reset.
+\[
+\log_2(K^N)=N\log_2 K
+\]
 
----
+bits. Thus an exact fixed-size memory cannot represent arbitrary growing associative tables without assumptions about the data, query distribution, or tolerated error.
 
-## 2. What changed from the first prototype
+### Approximate sequence guarantee
 
-| Area | Previous prototype | Current default |
-|---|---|---|
-| Slot representation | One vector per slot | Separate address key and payload value |
-| Address design | Shared content/context feature | Stable content anchor + learnable contextual residual; same projection for read/write |
-| Write update | Erase/add over top-k slots | Precision-weighted update with merge/split decision |
-| Conflicting records | Similarity-only merge | Split similar-address / incompatible-payload records and mark ambiguity |
-| Retrieval confidence | Learned scalar head | Evidence × concentration × precision × ambiguity calibration |
-| Consolidation | Usage/entropy heuristic | EMA of leave-one-slot-out representation influence |
-| Sequence state | Mutable state kept on the module | Explicit per-stream `MOSAICState` |
-| Pair recall | No explicit key/value pairing contract | `write_key_mask` + `write_mask` binding |
-| Positional encoding | First position reused at every token | Correct per-step positional index |
-| Training data | Stale dataset interfaces and labels | Deterministic finite datasets with explicit memory write masks |
-| Training/evaluation | Incompatible train/test APIs | Unified `run_epoch`, ignored-label loss and smoke-test options |
+If the expected conditional KL error at step `t`, measured under the data-generating history distribution, is at most `epsilon_t`, the chain rule gives a bound on expected joint-sequence KL by `sum_t epsilon_t`. Pinsker's inequality then yields a total-variation bound of `sqrt(sum_t epsilon_t / 2)`. This is a bound on a specified distribution and horizon; it is not automatically a guarantee for unseen adversarial queries.
 
-The original `model/memory_bank.py` is retained as a historical baseline/reference, but the default `MemNet` now uses `model/associative_memory.py`.
+The formal arguments, assumptions, and limitations are in [`RESEARCH_NOTES.md`](RESEARCH_NOTES.md).
 
----
+## Installation
 
-## 3. Installation
-
-Python 3.10+ and PyTorch 2.4+ are recommended.
+Python 3.10+ is recommended. Install the project dependencies:
 
 ```bash
-git clone https://github.com/Ant1pozitive/memory-is-all-you-need.git
-cd memory-is-all-you-need
-pip install -r requirements.txt
-pip install -r requirements-dev.txt  # tests
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 ```
 
-Visualization utilities have their own optional dependencies:
-
-```bash
-pip install -r requirements-visualization.txt
-```
-
-## 4. Tests and mechanism benchmarks
-
-Current development-environment verification: **22 tests passed** with `python -m pytest -q`; `python -m compileall -q .` also completed successfully. These checks cover implementation contracts and integration, not evidence of task-level superiority.
-
-Run the test suite:
+## Verify the project
 
 ```bash
 python -m pytest -q
+python -m compileall -q .
 ```
 
-Run deterministic retrieval/conflict microbenchmarks:
+The release was validated with **58 passing tests** in the authoring environment. See [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) for the exact validation scope and the small smoke-run outputs. A passing test suite establishes implementation invariants, not superiority over other memory architectures.
+
+## Train RPSM
+
+The default task is paired counterfactual branching: a shared support prefix is forked into two futures, each changing the same key to a different value. Both futures are queried with the same keys.
 
 ```bash
-python benchmarks/run_mosaic_benchmark.py
+python train.py \
+  --task counterfactual \
+  --architecture rpsm \
+  --epochs 20 \
+  --batch-size 16 \
+  --num-pairs 5 \
+  --num-queries 5 \
+  --delay-len 100 \
+  --closure-weight 0.10 \
+  --basis-rate-weight 0.005 \
+  --basis-slots 64 \
+  --residual-slots 8 \
+  --counterexample-threshold 0.20 \
+  --seed 42 \
+  --output checkpoints/rpsm_counterfactual.pt
 ```
 
-The benchmark reports (a) top-1 retrieval accuracy on clean, noisy-key lookups against a cosine-only top-1 reference, (b) confidence reduction after a deliberate same-address / different-payload collision, and (c) whether a repeated payload variant reuses its existing trace rather than allocating a duplicate. It is explicitly a **mechanism microbenchmark**, not a trained-model leaderboard result.
-
-On the development environment used for this revision (Python 3.13.5, PyTorch 2.10.0 CPU), the recorded run produced:
-
-```json
-{
-  "benchmark_type": "mechanism_microbenchmark_not_trained_model_evaluation",
-  "clean_retrieval": {
-    "items": 48,
-    "dimension": 64,
-    "query_noise_std": 0.08,
-    "cosine_top1_accuracy": 1.0,
-    "mosaic_topk_accuracy": 1.0
-  },
-  "conflict_calibration": {
-    "slots_after_conflicting_write": 2,
-    "ambiguity_mass": 0.35,
-    "confidence_before_conflict": 0.6667,
-    "confidence_after_conflict": 0.00000848,
-    "confidence_drop": 0.66666
-  },
-  "multivalue_reuse": {
-    "slots_after_first_conflict": 2,
-    "slots_after_repeating_existing_variant": 2,
-    "value_precision_increased": true
-  }
-}
-```
-
-The clean lookup test shows parity with cosine retrieval on an easy synthetic case; the conflict test shows the intended uncertainty response. Neither result establishes higher task accuracy or better language modeling.
-
-A small pre-MQAR-extension CPU probe (single-query setting, one seed, 100 updates, 3 key/value pairs, delay 4, vocabulary 12) reached 13.75% validation accuracy over 320 queries versus a nominal 10% random baseline. This is near chance and is not evidence of a reliable gain. A longer 500-update multi-query probe exceeded the available 180-second CPU execution limit, so no result is reported for it.
-
-## 5. Training
-
-Associative key/value recall is the recommended first task:
+For a fast integration smoke test:
 
 ```bash
-python train.py --task associative --epochs 20 --batch-size 16 \
-  --num-pairs 5 --num-queries 5 --delay-len 100
+python train.py \
+  --task counterfactual \
+  --epochs 1 \
+  --batch-size 2 \
+  --num-pairs 3 \
+  --num-queries 2 \
+  --delay-len 3 \
+  --steps-per-epoch 2 \
+  --no-save
 ```
 
-Delayed copy:
+The full-context teacher uses a causal attention mask and is stop-gradient. It sees the prefix plus the current branch, but not future tokens beyond the prediction position. Closure distillation is a training surrogate: the teacher is the same Transformer controller with full causal context and zero external-memory read, not an oracle for the true data distribution.
+
+## Train comparison baselines
+
+MOSAIC:
 
 ```bash
-python train.py --task copy --epochs 20 --batch-size 16 --delay-len 100
+python train.py --task associative --architecture mosaic --epochs 20 --seed 42
 ```
 
-Synthetic few-shot label association:
+Predictive Posterior Memory:
 
 ```bash
-python train.py --task omniglot --epochs 20 --batch-size 16 --delay-len 100
+python train.py --task associative --architecture predictive_bayes --epochs 20 --seed 42
 ```
 
-The `omniglot` task is a **symbolic token-level proxy**, not the image-based Omniglot benchmark.
-
-For a fast end-to-end smoke run:
+RPSM on the single-branch update task:
 
 ```bash
-python train.py --task associative --epochs 1 --batch-size 4 \
-  --delay-len 12 --steps-per-epoch 30 --no-save
+python train.py --task branching --architecture rpsm --epochs 20 --seed 42
 ```
 
-Save the best validation checkpoint (default `checkpoints/mosaic_memnet.pt`):
+The PPM posterior is exact only within its specified learned-feature linear-Gaussian key/value model with a fixed feature map during each posterior episode. It is not assumed to be universally optimal.
 
-```bash
-python train.py --task associative --epochs 20 --output checkpoints/associative.pt
-```
+## Counterexample search and refinement
 
-CUDA mixed precision is opt-in:
-
-```bash
-python train.py --task associative --amp
-```
-
-The associative task creates multiple query events over the same support set. The data loaders return four tensors: `input_seq`, `targets`, `write_mask`, and `write_key_mask`. `-100` target positions are ignored by cross-entropy. `write_mask` controls memory commits; `write_key_mask` captures the key half of a pair. `--num-pairs` and `--num-queries` control support/query counts. This is a compact MQAR-style synthetic task, not a byte-for-byte reproduction of a published benchmark implementation.
-
-## 6. Python API: streaming example
+The public API accepts a memory state and the full history that produced it:
 
 ```python
 import torch
-from config import cfg
+from config import BaseConfig
 from model.memnet import MemNet
 
+cfg = BaseConfig()
 model = MemNet(cfg).eval()
-with torch.no_grad():
-    chunk_1 = torch.randint(0, cfg.model.vocab_size - 2, (1, 64))
-    chunk_2 = torch.randint(0, cfg.model.vocab_size - 2, (1, 64))
 
-    logits_1, reconstruction_1, _, state = model(
-        chunk_1,
+history = torch.tensor([[1, 5, 2, 6, 3, 7]])
+write_mask = torch.tensor([[False, True, False, True, False, True]])
+write_key_mask = torch.tensor([[True, False, True, False, True, False]])
+
+with torch.no_grad():
+    _, _, _, state = model(
+        history,
+        write_mask=write_mask,
+        write_key_mask=write_key_mask,
         return_state=True,
     )
-    logits_2, reconstruction_2, _, state = model(
-        chunk_2,
-        memory_state=state,
-        return_state=True,
+    counterexample = model.find_counterexample(history, state)
+    refined_state, diagnostics = model.refine_with_counterexample(
+        state, counterexample
     )
+
+print(counterexample["token"], counterexample["kl"])
+print(diagnostics["expanded"])
 ```
 
-`return_attn=True` adds a diagnostics dictionary containing STM/LTM read weights, STM write weights, per-bank confidence, fused retrieval confidence and ambiguity traces.
+If `candidates` is omitted, the search enumerates the model vocabulary. If supplied, it searches only those token IDs. This is exhaustive over that finite set, not over all possible natural-language queries. Refinement is bounded by the configured basis capacity and can evict an older entry.
 
----
+## Continue a stream
 
-## 7. Research plan and falsifiable claims
+```python
+with torch.no_grad():
+    logits_1, _, _, state = model(chunk_1, return_state=True)
+    logits_2, _, _, state = model(chunk_2, memory_state=state, return_state=True)
+```
 
-The current architecture tests mechanism correctness. The following claims still need controlled experiments:
+To train closure on a later chunk, provide the exact prefix to the teacher:
 
-1. **Conflict splitting should reduce destructive overwrites** on Multi-Query Associative Recall (MQAR) and controlled key-collision tests.
-2. **Counterfactual influence should improve memory efficiency** over access-frequency and similarity-only consolidation at a fixed slot budget.
-3. **Precision-aware writes should improve retention/plasticity trade-offs** under sequential task shifts versus fixed-rate EMA updates.
-4. **Confidence should be calibrated**: errors and ambiguous duplicate-address cases should have lower confidence, including when `topk=1`; measure Brier score, ECE and risk-coverage curves. The current model receives this confidence as an explicit feature, but its predictive calibration still needs training/evaluation.
-5. **Two-timescale memory should improve long-delay recall** over STM-only and LTM-only ablations without excessive latency or memory overhead.
+```python
+logits, _, aux, state = model(
+    chunk_2,
+    memory_state=state,
+    teacher_prefix=chunk_1,
+    compute_closure=True,
+    closure_mask=target_mask,
+    return_attn=True,
+    return_state=True,
+)
+```
 
-Required baselines: vanilla Transformer, original prototype, cosine key/value memory, precision-only memory, conflict splitting without counterfactual influence, and full MOSAIC. Report at least 5 random seeds, accuracy/F1 as appropriate, latency, peak memory, write count, occupied slots and calibration metrics.
+The prefix is used only by the teacher. The student continues from `memory_state`.
 
-See [`RESEARCH_NOTES.md`](RESEARCH_NOTES.md) for formulas, prior-art boundaries and an ablation plan. See [`CHANGELOG.md`](CHANGELOG.md) for revision details.
+## Mechanism benchmark
 
----
+```bash
+python benchmarks/run_rpsm_benchmark.py --seed 31415 --basis-slots 32 --residual-slots 4
+```
 
-## 8. Related work and novelty boundary
+The benchmark checks:
 
-MOSAIC is positioned as a research hypothesis adjacent to, not a replacement for, several active directions:
+- full-sequence versus chunked-stream recurrence equivalence;
+- finite-vocabulary candidate disagreement against a causal full-context teacher;
+- bounded counterexample-driven basis expansion;
+- active basis/residual capacity.
 
-- [Titans: Learning to Memorize at Test Time (NeurIPS 2025)](https://proceedings.neurips.cc/paper_files/paper/2025/hash/a4ca07aa108036f80cbb5b82285fd4b1-Abstract-Conference.html) studies neural long-term memory, surprise-based updates and momentum/forgetting.
-- [MIRAS / Titans overview (Google Research, 4 Dec 2025)](https://research.google/blog/titans-miras-helping-ai-have-long-term-memory/) frames memory through online updates and adaptive forgetting.
-- [Palimpsa (ICML 2026)](https://proceedings.mlr.press/v306/bonnet26a.html) addresses interference and stability/plasticity using Bayesian metaplasticity.
-- [GradMem (ICML 2026)](https://proceedings.mlr.press/v306/kuratov26a.html) writes context into compact memory tokens using test-time gradient descent and iterative reconstruction.
-- [Long Context Modeling with Ranked Memory-Augmented Retrieval (ACL 2026)](https://aclanthology.org/2026.acl-long.162/) studies relevance ranking and pointwise reranking of key/value memories with historical usage signals.
-- [MemForest (2026)](https://arxiv.org/abs/2605.23986) studies scalable temporal indexing and efficient memory construction for long-running agents.
+It is intentionally labelled as a **mechanism benchmark, not a task leaderboard**. Results are documented in [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md).
 
-Therefore, surprise-gated writing, Bayesian importance, associative retrieval, dual memories and consolidation are **not** claimed as new in isolation. The candidate contribution to investigate is the joint mechanism of (i) content-anchored but context-refined shared read/write addressing, (ii) address/payload compatibility-based multi-hypothesis conflict splitting, (iii) duplicate-variant reuse under a multi-valued address, (iv) query-local confidence using a full-bank best-vs-second-best retrieval-score margin and explicit uncertainty conditioning of the controller, and (v) representation-level leave-one-slot-out influence as a redundancy-aware consolidation signal. This is a hypothesis about the *combination and interaction* of mechanisms, not a claim that each component is unprecedented. A literature review and ablations are mandatory before any novelty claim or paper submission.
+## Important limitations
 
----
+1. RPSM does not compute an exact minimal causal state or the exact predictive Hankel rank. It learns a finite recurrent approximation.
+2. The closure loss distils a same-model causal full-context teacher. Teacher errors and the teacher/student architecture gap can affect the learned state.
+3. The adversarial query search is finite-vocabulary and only exhaustive over its candidate set.
+4. Counterexample correction is a learned projection of teacher/student predictive disagreement. It is a bounded refinement heuristic, not a theorem that all future distinctions will be recovered.
+5. The rate penalty is active-slot occupancy, not a direct estimate of mutual information or description length.
+6. No claim is made that RPSM currently outperforms MOSAIC, PPM, Titans, ATLAS, or other published systems. Such a claim requires matched-compute, multi-seed experiments on external memory benchmarks.
+7. Default positional embeddings impose a maximum sequence length. Streaming beyond it needs a relative/rotary positional scheme or an explicit position policy.
 
-## 9. Current limitations
+## Project layout
 
-- This repository is a small PyTorch research prototype, not a pretrained LLM integration or production memory service.
-- No evaluation has been run on LongMemEval, LoCoMo, bAbI, SQuAD, the canonical MQAR benchmark implementation or a real Omniglot image split in this revision. The repository's associative task is a local multi-query synthetic analogue.
-- The mechanism microbenchmark is intentionally narrow and does not establish a general performance gain.
-- Pair binding currently assumes adjacent key/value token events; richer event schemas need a separate interface.
-- The counterfactual score measures representation influence, not actual downstream loss reduction.
-- Memory states are explicit Python dataclasses; persistence/versioning and safe multi-tenant storage are not implemented.
-- Distributed training and `torch.compile` support are not advertised in this revision; correctness and reproducibility take priority until separately validated.
+```text
+model/
+  controller.py                 Transformer controller
+  memnet.py                     Backend selection, closure, branching, search
+  rpsm.py                       Recursive predictive-state memory
+  predictive_memory.py          PPM comparison baseline
+  associative_memory.py        MOSAIC comparison baseline
+  memory_bank.py                MOSAIC storage primitives
+data/
+  counterfactual_branching.py   Paired, shared-prefix counterfactual task
+  branching_predictive.py       Single-branch update task
+  associative_recall.py         Associative recall
+  copy_dataset.py               Copy task
+  omniglot_dataset.py           Omniglot-style task
+tests/                          Unit and integration tests
+benchmarks/                     Reproducible mechanism and baseline probes
+```
 
-The intended workflow is: reproduce the unit tests, run the mechanism benchmarks, train synthetic tasks, then implement controlled ablations and external benchmarks before drawing performance conclusions.
+## Quick-start notebook
+
+Open [`notebooks/rpsm_quickstart.ipynb`](notebooks/rpsm_quickstart.ipynb) to run a small paired-branch example and finite-vocabulary counterexample search interactively.
+
+## Research documentation
+
+- [`RESEARCH_NOTES.md`](RESEARCH_NOTES.md): derivations, assumptions, and falsifiable hypotheses.
+- [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md): exact commands, outputs, and scope of validation.
+- [`CHANGELOG.md`](CHANGELOG.md): implementation history.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+See [`LICENSE`](LICENSE).
